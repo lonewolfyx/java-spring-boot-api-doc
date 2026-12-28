@@ -1,0 +1,168 @@
+name: checkout-lab
+x-check: &check
+  interval: 5s
+  timeout: 4s
+  start_period: 45s
+  retries: 25
+x-java: &java
+  image: checkout-lab-app:1.0
+  build: .
+  environment: &env
+    SPRING_PROFILES_ACTIVE: nacos,stack
+    NACOS_ADDR: nacos:8848
+    SERVER_ADDRESS: 0.0.0.0
+    SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "5"
+    MQ_NAMESERVER: namesrv:9876
+x-dependencies: &dependencies
+  mysql: { condition: service_healthy }
+  nacos: { condition: service_healthy }
+  seata: { condition: service_healthy }
+  topics: { condition: service_completed_successfully }
+
+services:
+  nacos:
+    image: nacos/nacos-server:v3.3.1
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      NACOS_AUTH_IDENTITY_KEY: checkout
+      NACOS_AUTH_IDENTITY_VALUE: local
+      NACOS_AUTH_TOKEN: "${NACOS_AUTH_TOKEN:-}"
+      JVM_XMS: 128m
+      JVM_XMX: 320m
+      JVM_XMN: 64m
+      JAVA_TOOL_OPTIONS: "-XX:ActiveProcessorCount=2"
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        if [ -z "$$NACOS_AUTH_TOKEN" ]; then
+          export NACOS_AUTH_TOKEN=$$(head -c 48 /dev/urandom | base64)
+        fi
+        exec bash bin/docker-startup.sh
+    ports:
+      - "127.0.0.1:28848:8848"
+      - "127.0.0.1:29848:9848"
+      - "127.0.0.1:29080:8080"
+    healthcheck:
+      <<: *check
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8848/nacos/v3/admin/core/state/readiness"]
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    command: ["--performance-schema=OFF", "--innodb-buffer-pool-size=64M", "--max-connections=60"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./deploy/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      <<: *check
+      test: ["CMD-SHELL", "MYSQL_PWD=orders-local mysql -h 127.0.0.1 -uorders orders -e 'select 1 from undo_log limit 1'"]
+
+  seata:
+    image: apache/seata-server:2.5.0
+    environment:
+      STORE_MODE: file
+      JVM_XMS: 96m
+      JVM_XMX: 256m
+      JAVA_TOOL_OPTIONS: "-XX:ActiveProcessorCount=2"
+    volumes:
+      - seata-data:/seata-server/sessionStore
+    healthcheck:
+      <<: *check
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8091"]
+
+  sentinel:
+    image: checkout-lab-sentinel:1.8.9
+    build:
+      context: .
+      dockerfile: deploy/sentinel.Dockerfile
+    ports:
+      - "127.0.0.1:28858:8080"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/"]
+
+  namesrv:
+    image: apache/rocketmq:5.3.3
+    command: ["sh", "mqnamesrv"]
+    environment:
+      HEAP_OPTS: "-Xms64m -Xmx128m -Xmn32m"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+
+  broker:
+    image: apache/rocketmq:5.3.3
+    depends_on:
+      namesrv: { condition: service_healthy }
+    user: root
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        chown rocketmq:rocketmq /home/rocketmq/store
+        exec runuser -u rocketmq -- sh mqbroker -n namesrv:9876 -c /tmp/broker.conf
+    environment:
+      HEAP_OPTS: "-Xms96m -Xmx256m -Xmn48m -XX:MaxDirectMemorySize=128m"
+    volumes:
+      - ./deploy/broker.conf:/tmp/broker.conf:ro
+      - mq-data:/home/rocketmq/store
+    healthcheck:
+      <<: *check
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+
+  topics:
+    image: apache/rocketmq:5.3.3
+    depends_on:
+      broker: { condition: service_healthy }
+    command:
+      - bash
+      - -ec
+      - |
+        for topic in checkout-reserve-v1 checkout-result-v1; do
+          java -Xmx96m -cp '../lib/*' org.apache.rocketmq.tools.command.MQAdminStartup \
+            updateTopic -n namesrv:9876 -b broker:10911 -t "$$topic" -r 2 -w 2
+        done
+
+  inventory:
+    <<: *java
+    command: ["inventory.jar"]
+    depends_on: *dependencies
+    ports:
+      - "127.0.0.1:19102:19102"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "curl", "-fsS", "http://localhost:19102/actuator/health/readiness"]
+
+  orders:
+    <<: *java
+    command: ["orders.jar"]
+    environment:
+      <<: *env
+      JAVA_TOOL_OPTIONS: "-Xms48m -Xmx256m -XX:ActiveProcessorCount=2 -XX:MaxDirectMemorySize=96m -XX:+UseSerialGC -Dproject.name=orders -Dcsp.sentinel.dashboard.server=sentinel:8080 -Dcsp.sentinel.api.port=8719"
+      ORDER_QPS: "5"
+    depends_on:
+      <<: *dependencies
+      sentinel: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:19101:19101"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "curl", "-fsS", "http://localhost:19101/actuator/health/readiness"]
+
+  gateway:
+    <<: *java
+    command: ["gateway.jar"]
+    depends_on:
+      orders: { condition: service_healthy }
+      inventory: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:19100:19100"
+    healthcheck:
+      <<: *check
+      test: ["CMD", "curl", "-fsS", "http://localhost:19100/api/orders"]
+
+volumes:
+  mysql-data:
+  mq-data:
+  seata-data:
